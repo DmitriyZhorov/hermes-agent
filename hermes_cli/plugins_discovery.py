@@ -203,7 +203,20 @@ def collect_directory_manifests(user_home: Optional[Path] = None) -> list[Plugin
     repo_plugins = _origin.get_bundled_plugins_dir()
     logger.debug("Scanning bundled plugins: %s", repo_plugins)
     _scan("bundled (top-level)", repo_plugins, "bundled", set(BUNDLED_OWN_DISCOVERY))
-    user_dir = (user_home or get_hermes_home()) / "plugins"
+    own_home = user_home or get_hermes_home()
+    # Shared user plugins live in the launch home's plugins dir (where
+    # ``hermes plugins install`` puts them). A secondary profile's manager must
+    # scan them too — gated by this home's own enabled/disabled config in the
+    # load pass — or install-once/enable-per-profile can never load a user
+    # plugin under a named profile (its manager discovers an empty registry).
+    # Own-home copies scan later and win collisions, mirroring project > user.
+    from hermes_constants import get_process_hermes_home
+    launch_home = Path(get_process_hermes_home())
+    if launch_home.resolve() != own_home.resolve():
+        shared_dir = launch_home / "plugins"
+        logger.debug("Scanning shared user plugins: %s", shared_dir)
+        _scan("user (shared)", shared_dir, "user")
+    user_dir = own_home / "plugins"
     logger.debug("Scanning user plugins: %s", user_dir)
     _scan("user", user_dir, "user")
     if _origin._env_enabled("HERMES_ENABLE_PROJECT_PLUGINS"):

@@ -1,3 +1,5 @@
+# health: allow FILE_LINES -- this PR lands TUI-gateway on_session_open delivery at its
+# create/resume attach points in-session; splitting this handler module is a separate refactor
 """Session / delegation / spawn-tree / billing / pet JSON-RPC handlers.
 
 Bodies are rebound onto server.py's globals at install time (method_ctx.py), so they use server
@@ -225,6 +227,39 @@ def _billing_pending_change(result: dict) -> dict:
     return {"ok": True, "message": result.get("message"), "payload": result}
 
 
+# TUI-gateway on_session_open delivery (#89385 follow-up): GUI sessions are created here,
+# not via the gateway authority, so open_local() never runs for them. Fire the hook at the
+# fresh-attachment points below (create + resume builds; reuse polls do not re-fire),
+# mirroring gateway delivery (profile-scoped, once per attachment).
+
+
+def _fire_on_session_open(session: dict, *, reason: str) -> None:
+    """Deliver ``on_session_open`` for a TUI-gateway session attachment (Desktop/TUI).
+
+    Invoked once per fresh attachment by the create/resume-build paths; an already-live
+    session's resume poll never reaches it, matching the gateway's subscription gate.
+    """
+    session_key = session.get("session_key") or ""
+    if not session_key:
+        return
+    try:
+        from gateway.session_policy import SURFACES
+        source = _session_source(session)  # ty: ignore[unresolved-reference]
+        platform = SURFACES.get(source, source)
+        # Invoke under the session's own profile scope; invoke_hook lazy-discovers
+        # that profile's plugins on first use (incl. the process's first session).
+        with _session_profile_runtime_scope(session):  # ty: ignore[unresolved-reference]
+            from hermes_cli.lifecycle import invoke_hook
+            invoke_hook(
+                "on_session_open",
+                session_id=session_key,
+                platform=platform,
+                reason=reason,
+            )
+    except Exception:
+        logger.warning("on_session_open delivery failed for %s", session_key, exc_info=True)  # ty: ignore[unresolved-reference]
+
+
 # ── session.create / list / most_recent / facts ──────────────────────
 def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> dict:
     """``session.create``; ``copy_parent_history`` (``session.branch_stored``) reads the parent's
@@ -336,6 +371,7 @@ def _create_session(rid, params: dict, *, copy_parent_history: bool = False) -> 
         _register_session_cwd(_sessions[sid])
         if idem_key is not None:
             _idempotency_keys[idem_key] = (sid, now)
+    _fire_on_session_open(_sessions[sid], reason="resume" if history else "create")  # ty: ignore[unresolved-reference]
     if session_model_override:
         # A composer pick rides in as this override and beats model.default for the whole session;
         # name both so agent.log alone explains which model a new chat runs, and why (#107410).
@@ -963,9 +999,24 @@ def _(rid, params: dict) -> dict:
         from approval.yolo import restore_session_yolo  # a fresh backend starts with an empty set
         restore_session_yolo(ctx.target, session_yolo_enabled((ctx.found or {}).get("model_config")))
         if ctx.lazy:
-            return _resume_lazy(ctx)
-        return _resume_eager(ctx) if ctx.eager_build else (
-            _resume_deferred(ctx) if ctx.defer_history else _resume_cold(ctx))
+            result = _resume_lazy(ctx)
+        else:
+            result = _resume_eager(ctx) if ctx.eager_build else (
+                _resume_deferred(ctx) if ctx.defer_history else _resume_cold(ctx))
+        # Fresh build attachment (the reuse-live poll above returns earlier): deliver
+        # on_session_open like the gateway authority does for canonical attaches.
+        # Platform follows the stored session's origin surface (frozen at creation,
+        # like the gateway's policy), not the rebuilt runtime's default source.
+        inner = result.get("result") if isinstance(result, dict) else None
+        live_sid = (inner or {}).get("session_id") if isinstance(inner, dict) else None
+        live_session = _sessions.get(live_sid) if live_sid else None  # ty: ignore[unresolved-reference]
+        if live_session is not None:
+            stored_source = (ctx.found or {}).get("source")
+            if stored_source:
+                live_session = {**live_session, "source": stored_source}
+            _fire_on_session_open(
+                live_session, reason="resume" if live_session.get("history") else "create")
+        return result
     finally:
         # A dedicated profile store this resume still owns is released here; its handle beside it with it.
         if ctx.owns_db and ctx.db is not None:
